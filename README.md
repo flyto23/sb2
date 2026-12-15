@@ -2,7 +2,7 @@
 
 轻量级一键脚本：**sing-box（VLESS-REALITY）+ NaiveProxy（Caddy）**，并内置 **Cloudflare Argo** 隧道管理。
 
-- 以原 `sb` 项目为主干，移除 Hysteria2，只保留 VLESS-REALITY 与 NaiveProxy
+- 以原 `sb` 项目为主干，只保留 VLESS-REALITY 与 NaiveProxy
 - 安装时依次询问 VLESS 端口（默认 `55201`）、Naive 端口（默认 `55301`）等必要参数
 - 参数确认后，先创建 VLESS，再创建 NaiveProxy
 - 安装过程只输出简短结果，例如 `vless安装完成`、`naive安装完成`
