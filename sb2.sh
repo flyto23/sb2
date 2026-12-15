@@ -2612,11 +2612,11 @@ argo_menu() {
     while :; do
         clear_screen
         argo_header
-        printf '  %s[1]%s 快速隧道        %s[2]%s 固定隧道\n' \
+        printf '  %s[1]%s 快速隧道        %s[4]%s 删除隧道\n' \
             "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
-        printf '  %s[3]%s 状态/启停       %s[4]%s 删除隧道\n' \
+        printf '  %s[2]%s 固定隧道        %s[5]%s 卸载 Argo\n' \
             "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
-        printf '  %s[5]%s 卸载 Argo\n' "$C_GREEN" "$C_END"
+        printf '  %s[3]%s 状态/启停\n' "$C_GREEN" "$C_END"
         printf '%s------------------------------------------------%s\n' "$C_GREY" "$C_END"
         printf '  %s[0]%s 返回主菜单\n\n' "$C_GREEN" "$C_END"
         read -rp "请选择: " c
