@@ -7,7 +7,7 @@ SB_VER="v1.0.0"
 SB_REPO="flyto23/sb2"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb2.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb2.sh?ref=main"
-SB_CORE_FALLBACK="v1.14.8"
+SB_CORE_FALLBACK="v1.14.9"
 
 SB_DIR="${SB_DIR:-/etc/sb2}"
 SB_CORE="$SB_DIR/bin/sing-box"
