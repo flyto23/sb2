@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# sb2 - 轻量 sing-box (VLESS-REALITY) + NaiveProxy + Cloudflare Argo 管理脚本
+# sb2 - 轻量 sing-box (Vless) + Naive + Cloudflare Argo 管理脚本
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v1.0.0"
+SB_VER="v1.1.0"
 SB_REPO="flyto23/sb2"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb2.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb2.sh?ref=main"
@@ -25,15 +25,19 @@ SB_BIN="/usr/local/bin/sb2"
 SB_SERVICE="sb2"
 SB_NAIVE_SERVICE="sb2-naive"
 SB_ARGO_SERVICE="sb2-argo"
+SB_ARGO_NODE_SERVICE="sb2-argo-node"
 
 ARGO_BIN="$SB_DIR/bin/cloudflared"
 ARGO_CFG="$SB_DIR/argo.yml"
 ARGO_LOG="$SB_LOG/argo.log"
 ARGO_PID="$SB_DIR/argo.pid"
+ARGO_NODE_CONFIG="$SB_DIR/argo-node.json"
+ARGO_LINKS="$SB_DIR/argo-links.txt"
 
 VLESS_PORT=55201
 NAIVE_PORT=55301
 REALITY_SNI="www.microsoft.com"
+VLESS_INSTALLED=1
 NAIVE_DOMAIN=""
 NAIVE_USER=""
 NAIVE_PASS=""
@@ -45,6 +49,13 @@ IPV4=""
 IPV6=""
 V4_COUNTRY=""
 V6_COUNTRY=""
+ARGO_NODE_PORT=""
+ARGO_NODE_PROTOCOL=""
+ARGO_NODE_UUID=""
+ARGO_NODE_PATH=""
+ARGO_IP_VERSION="4"
+ARGO_QUICK_HOST=""
+ARGO_DOMAIN=""
 
 CADDY_NAIVE_URL="https://github.com/klzgrad/forwardproxy/releases/download/v2.11.7-naive2/caddy-forwardproxy-naive.tar.xz"
 
@@ -556,6 +567,10 @@ naive_enabled() {
     [[ ${NAIVE_INSTALLED:-0} == 1 && -n ${NAIVE_DOMAIN:-} && -n ${NAIVE_USER:-} && -n ${NAIVE_PASS:-} ]]
 }
 
+vless_enabled() {
+    [[ ${VLESS_INSTALLED:-1} == 1 ]]
+}
+
 save_meta() {
     umask 077
     mkdir -p "$SB_DIR"
@@ -570,10 +585,18 @@ save_meta() {
         printf 'NAIVE_USER=%q\n' "$NAIVE_USER"
         printf 'NAIVE_PASS=%q\n' "$NAIVE_PASS"
         printf 'NAIVE_INSTALLED=%q\n' "$NAIVE_INSTALLED"
+        printf 'VLESS_INSTALLED=%q\n' "$VLESS_INSTALLED"
         printf 'IPV4=%q\n' "$IPV4"
         printf 'IPV6=%q\n' "$IPV6"
         printf 'V4_COUNTRY=%q\n' "$V4_COUNTRY"
         printf 'V6_COUNTRY=%q\n' "$V6_COUNTRY"
+        printf 'ARGO_NODE_PORT=%q\n' "$ARGO_NODE_PORT"
+        printf 'ARGO_NODE_PROTOCOL=%q\n' "$ARGO_NODE_PROTOCOL"
+        printf 'ARGO_NODE_UUID=%q\n' "$ARGO_NODE_UUID"
+        printf 'ARGO_NODE_PATH=%q\n' "$ARGO_NODE_PATH"
+        printf 'ARGO_IP_VERSION=%q\n' "$ARGO_IP_VERSION"
+        printf 'ARGO_QUICK_HOST=%q\n' "$ARGO_QUICK_HOST"
+        printf 'ARGO_DOMAIN=%q\n' "$ARGO_DOMAIN"
     } >"$SB_META.tmp"
     mv -f "$SB_META.tmp" "$SB_META"
     chmod 600 "$SB_META"
@@ -588,8 +611,11 @@ load_meta() {
     : "${VLESS_UUID:=}" "${REALITY_PVK:=}" "${REALITY_PBK:=}"
     : "${NAIVE_DOMAIN:=}" "${NAIVE_USER:=}" "${NAIVE_PASS:=}"
     : "${NAIVE_INSTALLED:=0}"
+    : "${VLESS_INSTALLED:=1}"
     : "${IPV4:=}" "${IPV6:=}"
     : "${V4_COUNTRY:=}" "${V6_COUNTRY:=}"
+    : "${ARGO_NODE_PORT:=}" "${ARGO_NODE_PROTOCOL:=}" "${ARGO_NODE_UUID:=}" "${ARGO_NODE_PATH:=}"
+    : "${ARGO_IP_VERSION:=4}" "${ARGO_QUICK_HOST:=}" "${ARGO_DOMAIN:=}"
 }
 
 # ---------------------------------------------------------------- sing-box 配置
@@ -651,7 +677,7 @@ EOF
     chmod 600 "$SB_CONFIG"
 }
 
-# ---------------------------------------------------------------- NaiveProxy 配置
+# ---------------------------------------------------------------- Naive 配置
 write_naive_config() {
     [[ -n $NAIVE_DOMAIN ]] || {
         warn "未配置 Naive 域名"
@@ -709,7 +735,7 @@ ensure_naive_binary() {
         esac
     fi
     if [[ $ARCH != amd64 ]]; then
-        warn "NaiveProxy 目前仅提供 amd64 版本（当前架构: $ARCH），跳过"
+        warn "Naive 目前仅提供 amd64 版本（当前架构: $ARCH），跳过"
         return 1
     fi
     if ! command -v xz >/dev/null 2>&1; then
@@ -780,6 +806,10 @@ node_name() {
     printf '%s-%s-%s' "$(printf '%s' "$cc" | tr '[:upper:]' '[:lower:]')" "$proto" "$ver"
 }
 
+has_nodes() {
+    [[ -n ${IPV4:-} || -n ${IPV6:-} ]] && { vless_enabled || naive_enabled; }
+}
+
 vless_link() {
     printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&type=tcp#%s\n' \
         "$VLESS_UUID" "$1" "$VLESS_PORT" "$REALITY_SNI" "$(urlencode "$REALITY_PBK")" "$2"
@@ -792,25 +822,37 @@ naive_link() {
 
 write_links() {
     local tmp="$SB_LINKS.tmp"
+    if ! has_nodes; then
+        rm -f "$SB_LINKS"
+        return 0
+    fi
     : >"$tmp"
     if [[ -n $IPV4 ]]; then
-        {
-            echo "#V4"
-            vless_link "$IPV4" "$(node_name Vless v4)"
-            if naive_enabled; then
-                naive_link "$NAIVE_DOMAIN" "$(node_name Naive v4)"
-            fi
-        } >>"$tmp"
+        if vless_enabled || naive_enabled; then
+            {
+                echo "#V4"
+                if vless_enabled; then
+                    vless_link "$IPV4" "$(node_name Vless v4)"
+                fi
+                if naive_enabled; then
+                    naive_link "$NAIVE_DOMAIN" "$(node_name Naive v4)"
+                fi
+            } >>"$tmp"
+        fi
     fi
     if [[ -n $IPV6 ]]; then
         [[ -n $IPV4 ]] && echo >>"$tmp"
-        {
-            echo "#V6"
-            vless_link "[$IPV6]" "$(node_name Vless v6)"
-            if naive_enabled; then
-                naive_link "[$IPV6]" "$(node_name Naive v6)"
-            fi
-        } >>"$tmp"
+        if vless_enabled || naive_enabled; then
+            {
+                echo "#V6"
+                if vless_enabled; then
+                    vless_link "[$IPV6]" "$(node_name Vless v6)"
+                fi
+                if naive_enabled; then
+                    naive_link "[$IPV6]" "$(node_name Naive v6)"
+                fi
+            } >>"$tmp"
+        fi
     fi
     mv -f "$tmp" "$SB_LINKS"
     chmod 600 "$SB_LINKS"
@@ -835,8 +877,12 @@ yaml_vless() {
 EOF
 }
 
-# mihomo / Clash 目前不支持 naive 出站，YAML 仅放 VLESS，避免整份配置失效
+# mihomo / Clash 目前不支持 naive 出站，YAML 仅放 Vless，避免整份配置失效
 write_clash() {
+    if ! vless_enabled || [[ -z $IPV4 && -z $IPV6 ]]; then
+        rm -f "$SB_CLASH"
+        return 0
+    fi
     local tmp="$SB_CLASH.tmp"
     local names=() n
     {
@@ -946,16 +992,20 @@ build_client_nodes() {
     CLIENT_NAMES=()
     CLIENT_NODES=()
     if [[ -n $IPV4 ]]; then
-        CLIENT_NAMES+=("$(node_name Vless v4)")
-        CLIENT_NODES+=("$(json_vless "$(node_name Vless v4)" "$IPV4")")
+        if vless_enabled; then
+            CLIENT_NAMES+=("$(node_name Vless v4)")
+            CLIENT_NODES+=("$(json_vless "$(node_name Vless v4)" "$IPV4")")
+        fi
         if naive_enabled; then
             CLIENT_NAMES+=("$(node_name Naive v4)")
             CLIENT_NODES+=("$(json_naive "$(node_name Naive v4)" "$NAIVE_DOMAIN")")
         fi
     fi
     if [[ -n $IPV6 ]]; then
-        CLIENT_NAMES+=("$(node_name Vless v6)")
-        CLIENT_NODES+=("$(json_vless "$(node_name Vless v6)" "$IPV6")")
+        if vless_enabled; then
+            CLIENT_NAMES+=("$(node_name Vless v6)")
+            CLIENT_NODES+=("$(json_vless "$(node_name Vless v6)" "$IPV6")")
+        fi
         if naive_enabled; then
             CLIENT_NAMES+=("$(node_name Naive v6)")
             CLIENT_NODES+=("$(json_naive "$(node_name Naive v6)" "$IPV6")")
@@ -965,6 +1015,10 @@ build_client_nodes() {
 
 write_throne() {
     build_client_nodes
+    if [[ ${#CLIENT_NODES[@]} -eq 0 ]]; then
+        rm -f "$SB_THRONE"
+        return 0
+    fi
     local tmp="$SB_THRONE.tmp" nodes
     nodes=$(join_commas "${CLIENT_NODES[@]}")
     printf '[\n%s\n]\n' "$nodes" >"$tmp"
@@ -974,10 +1028,10 @@ write_throne() {
 
 write_singbox_client() {
     build_client_nodes
-    [[ ${#CLIENT_NAMES[@]} -gt 0 ]] || {
-        warn "没有可用节点，无法生成 sing-box 客户端配置"
-        return 1
-    }
+    if [[ ${#CLIENT_NAMES[@]} -eq 0 ]]; then
+        rm -f "$SB_CLIENT"
+        return 0
+    fi
     local tmp="$SB_CLIENT.tmp" tags="" n nodes
     for n in "${CLIENT_NAMES[@]}"; do
         [[ -n $tags ]] && tags+=","
@@ -1031,9 +1085,9 @@ write_outputs() {
 }
 
 show_result() {
-    if [[ ! -f $SB_LINKS ]]; then
-        warn "尚未生成分享链接，请稍后重试或重新生成配置"
-        return 1
+    if [[ ! -s $SB_LINKS ]]; then
+        warn "当前没有可用的节点配置"
+        return 0
     fi
     echo
     echo "========== 分享链接 =========="
@@ -1041,9 +1095,10 @@ show_result() {
     echo
     echo "========== 文件位置 =========="
     echo "分享链接: $SB_LINKS"
-    echo "Clash YAML: $SB_CLASH"
-    echo "sing-box JSON: $SB_CLIENT"
-    echo "Throne JSON: $SB_THRONE"
+    [[ -f $SB_CLASH ]] && echo "Clash YAML: $SB_CLASH"
+    [[ -f $SB_CLIENT ]] && echo "sing-box JSON: $SB_CLIENT"
+    [[ -f $SB_THRONE ]] && echo "Throne JSON: $SB_THRONE"
+    [[ -s $ARGO_LINKS ]] && echo "Argo 节点: $ARGO_LINKS"
     echo "配置目录: $SB_DIR"
     echo "=============================="
     echo
@@ -1071,6 +1126,13 @@ kill_by_exe() {
     done
 }
 
+kill_by_pattern() {
+    local pat=$1 sig=${2:-TERM} pid
+    for pid in $(pgrep -f "$pat" 2>/dev/null); do
+        kill -s "$sig" "$pid" 2>/dev/null
+    done
+}
+
 service_active() {
     local name=$1
     if [[ $INIT == systemd ]] && systemctl is-active --quiet "${name}.service" 2>/dev/null; then
@@ -1083,15 +1145,31 @@ service_active() {
 }
 
 is_running() {
-    service_active "$SB_SERVICE" || proc_running "$SB_CORE"
+    service_active "$SB_SERVICE" || pgrep -f "$SB_CORE run -c $SB_CONFIG" >/dev/null 2>&1
 }
 
 naive_running() {
     service_active "$SB_NAIVE_SERVICE" || proc_running "$SB_CADDY"
 }
 
+argo_fixed_running() {
+    service_active "$SB_ARGO_SERVICE" || pgrep -f "$ARGO_BIN.*--config $ARGO_CFG" >/dev/null 2>&1
+}
+
+argo_quick_running() {
+    [[ -f $ARGO_PID ]] || return 1
+    local pid
+    pid=$(cat "$ARGO_PID" 2>/dev/null)
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null
+}
+
 argo_running() {
-    service_active "$SB_ARGO_SERVICE" || proc_running "$ARGO_BIN"
+    argo_fixed_running || argo_quick_running
+}
+
+argo_node_running() {
+    service_active "$SB_ARGO_NODE_SERVICE" || pgrep -f "$SB_CORE run -c $ARGO_NODE_CONFIG" >/dev/null 2>&1
 }
 
 wait_running() {
@@ -1321,12 +1399,16 @@ naive_svc_restart() {
 }
 
 apply_config() {
-    write_config || return 1
+    if vless_enabled; then
+        write_config || return 1
+    fi
     if naive_enabled; then
         write_naive_config || return 1
     fi
     write_outputs || return 1
-    svc_restart || return 1
+    if vless_enabled; then
+        svc_restart || return 1
+    fi
     if naive_enabled; then
         naive_svc_restart || return 1
     fi
@@ -1358,17 +1440,21 @@ close_port() {
 }
 
 # ---------------------------------------------------------------- 安装流程
-prompt_install_params() {
-    need_tty
-    echo
-    VLESS_PORT=$(ask_port "VLESS 端口" "${VLESS_PORT:-55201}" "")
-    NAIVE_PORT=$(ask_port "Naive 端口" "${NAIVE_PORT:-55301}" "$VLESS_PORT")
-    REALITY_SNI=$(ask_domain "VLESS REALITY SNI" "${REALITY_SNI:-www.microsoft.com}")
-    info "NaiveProxy 需要一个已解析到本机的域名（Cloudflare 请使用「仅限 DNS / 灰云」）"
+prompt_naive_details() {
+    info "Naive 需要一个已解析到本机的域名（Cloudflare 请使用「仅限 DNS / 灰云」）"
     NAIVE_DOMAIN=$(ask_domain "Naive 域名" "${NAIVE_DOMAIN:-}")
     NAIVE_USER=$(ask_user "Naive 用户名" "${NAIVE_USER:-u$(rand_str 8)}")
     NAIVE_PASS=$(ask_pass "Naive 密码" "${NAIVE_PASS:-$(rand_str 24)}")
     echo
+}
+
+prompt_install_params() {
+    need_tty
+    echo
+    VLESS_PORT=$(ask_port "Vless 端口" "${VLESS_PORT:-55201}" "")
+    NAIVE_PORT=$(ask_port "Naive 端口" "${NAIVE_PORT:-55301}" "$VLESS_PORT")
+    REALITY_SNI=$(ask_domain "Vless SNI" "${REALITY_SNI:-www.microsoft.com}")
+    prompt_naive_details
 }
 
 prompt_naive_params() {
@@ -1377,11 +1463,7 @@ prompt_naive_params() {
         NAIVE_PORT=55301
     fi
     [[ $NAIVE_PORT == "$VLESS_PORT" ]] && NAIVE_PORT=55302
-    info "NaiveProxy 需要一个已解析到本机的域名（Cloudflare 请使用「仅限 DNS / 灰云」）"
-    NAIVE_DOMAIN=$(ask_domain "Naive 域名" "${NAIVE_DOMAIN:-}")
-    NAIVE_USER=$(ask_user "Naive 用户名" "${NAIVE_USER:-u$(rand_str 8)}")
-    NAIVE_PASS=$(ask_pass "Naive 密码" "${NAIVE_PASS:-$(rand_str 24)}")
-    echo
+    prompt_naive_details
 }
 
 install_vless() {
@@ -1397,7 +1479,7 @@ install_naive() {
     [[ -n $NAIVE_USER ]] || NAIVE_USER="u$(rand_str 8)"
     [[ -n $NAIVE_PASS ]] || NAIVE_PASS=$(rand_str 24)
     if [[ $NAIVE_PORT == "$VLESS_PORT" ]]; then
-        warn "Naive 端口不能与 VLESS 端口相同"
+        warn "Naive 端口不能与 Vless 端口相同"
         [[ $prev == 1 ]] || NAIVE_INSTALLED=2
         save_meta
         return 1
@@ -1447,7 +1529,7 @@ do_install() {
         IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
         refresh_ips || true
         [[ -z $IPV4 && -z $IPV6 ]] && err "无法获取公网 IP，请检查网络"
-        if [[ ${NAIVE_INSTALLED:-0} != 1 && -z $NAIVE_DOMAIN ]]; then
+        if [[ ${NAIVE_INSTALLED:-0} != 1 && ${NAIVE_INSTALLED:-0} != 3 && -z $NAIVE_DOMAIN ]]; then
             prompt_naive_params
         fi
     else
@@ -1458,21 +1540,27 @@ do_install() {
     fi
 
     [[ -x $SB_CORE ]] || install_core
-    [[ -n $VLESS_UUID ]] || VLESS_UUID=$(gen_uuid)
-    if [[ -z $REALITY_PVK || -z $REALITY_PBK ]]; then
-        gen_reality
+    if vless_enabled; then
+        [[ -n $VLESS_UUID ]] || VLESS_UUID=$(gen_uuid)
+        if [[ -z $REALITY_PVK || -z $REALITY_PBK ]]; then
+            gen_reality
+        fi
     fi
 
     save_meta
-    if install_vless; then
-        ok "vless安装完成"
-    else
-        err "vless 安装失败"
+    if vless_enabled; then
+        if install_vless; then
+            ok "Vless 安装完成"
+        else
+            err "Vless 安装失败"
+        fi
     fi
-    if install_naive; then
-        ok "naive安装完成"
-    else
-        warn "naive 安装失败，可稍后执行 sb2 --install 重试"
+    if [[ ${NAIVE_INSTALLED:-0} != 3 ]]; then
+        if install_naive; then
+            ok "Naive 安装完成"
+        else
+            warn "Naive 安装失败，可稍后执行 sb2 --install 重试"
+        fi
     fi
     save_meta
     write_outputs || warn "客户端配置生成失败"
@@ -1510,18 +1598,25 @@ update_script() {
 
 show_info() {
     local st
-    if is_running; then st="${C_GREEN}运行中${C_END}"; else st="${C_RED}已停止${C_END}"; fi
-    echo "VLESS 服务状态: $st"
-    if [[ ${NAIVE_INSTALLED:-0} == 1 ]]; then
-        if naive_running; then st="${C_GREEN}运行中${C_END}"; else st="${C_RED}已停止${C_END}"; fi
-        echo "Naive 服务状态: $st"
+    if vless_enabled; then
+        if is_running; then st="${C_GREEN}运行中${C_END}"; else st="${C_RED}已停止${C_END}"; fi
+        echo "Vless 状态: $st"
     else
-        echo "Naive 服务状态: ${C_GREY}未安装${C_END}"
+        echo "Vless 状态: ${C_GREY}未安装${C_END}"
+    fi
+    if naive_enabled; then
+        if naive_running; then st="${C_GREEN}运行中${C_END}"; else st="${C_RED}已停止${C_END}"; fi
+        echo "Naive 状态: $st"
+    else
+        echo "Naive 状态: ${C_GREY}未安装${C_END}"
     fi
     echo "sing-box: $(core_ver)"
     echo
     [[ -f $SB_LINKS ]] || write_outputs
     show_result
+    if [[ -s $ARGO_LINKS ]]; then
+        show_argo_result
+    fi
 }
 
 commit_change() {
@@ -1648,10 +1743,15 @@ regenerate_naive_creds() {
 }
 
 modify_vless() {
+    if ! vless_enabled; then
+        warn "Vless 未安装，请先到「增删配置」中添加"
+        pause
+        return
+    fi
     local c
     while :; do
         clear_screen
-        section_header "VLESS-REALITY" "配置"
+        section_header "Vless" "配置"
         printf '  %s[1]%s 端口  %s/tcp\n' "$C_GREEN" "$C_END" "$VLESS_PORT"
         printf '  %s[2]%s UUID\n' "$C_GREEN" "$C_END"
         printf '  %s[3]%s SNI   %s\n' "$C_GREEN" "$C_END" "$REALITY_SNI"
@@ -1668,10 +1768,15 @@ modify_vless() {
 }
 
 modify_naive() {
+    if ! naive_enabled; then
+        warn "Naive 未安装，请先到「增删配置」中添加"
+        pause
+        return
+    fi
     local c
     while :; do
         clear_screen
-        section_header "NaiveProxy" "配置"
+        section_header "Naive" "配置"
         printf '  %s[1]%s 端口    %s/tcp\n' "$C_GREEN" "$C_END" "$NAIVE_PORT"
         printf '  %s[2]%s 域名    %s\n' "$C_GREEN" "$C_END" "${NAIVE_DOMAIN:-未配置}"
         printf '  %s[3]%s 用户名  %s\n' "$C_GREEN" "$C_END" "${NAIVE_USER:-未配置}"
@@ -1696,8 +1801,8 @@ modify_menu() {
     while :; do
         clear_screen
         section_header "修改配置"
-        printf '  %s[1]%s VLESS-REALITY  %s/tcp\n' "$C_GREEN" "$C_END" "$VLESS_PORT"
-        printf '  %s[2]%s NaiveProxy     %s/tcp\n' "$C_GREEN" "$C_END" "$NAIVE_PORT"
+        printf '  %s[1]%s Vless  %s/tcp\n' "$C_GREEN" "$C_END" "$VLESS_PORT"
+        printf '  %s[2]%s Naive  %s/tcp\n' "$C_GREEN" "$C_END" "$NAIVE_PORT"
         printf '%s------------------------------------------------%s\n' "$C_GREY" "$C_END"
         printf '  %s[0]%s 返回\n\n' "$C_GREEN" "$C_END"
         read -rp "请选择: " c
@@ -1724,13 +1829,15 @@ regenerate() {
     if naive_enabled; then
         check_naive_ipv6 || true
     fi
-    VLESS_UUID=$(gen_uuid)
-    [[ -n $VLESS_UUID ]] || {
-        warn "生成 UUID 失败"
-        pause
-        return
-    }
-    gen_reality
+    if vless_enabled; then
+        VLESS_UUID=$(gen_uuid)
+        [[ -n $VLESS_UUID ]] || {
+            warn "生成 UUID 失败"
+            pause
+            return
+        }
+        gen_reality
+    fi
     if naive_enabled; then
         NAIVE_USER="u$(rand_str 8)"
         NAIVE_PASS=$(rand_str 24)
@@ -1742,6 +1849,142 @@ regenerate() {
         warn "应用失败"
     fi
     pause
+}
+
+remove_vless_files() {
+    unit_remove "$SB_SERVICE"
+    kill_by_pattern "$SB_CORE run -c $SB_CONFIG" TERM
+    sleep 1
+    kill_by_pattern "$SB_CORE run -c $SB_CONFIG" KILL
+    close_port "$VLESS_PORT"
+    rm -f "$SB_CONFIG" "$SB_DIR/.check.log"
+}
+
+remove_naive_files() {
+    unit_remove "$SB_NAIVE_SERVICE"
+    kill_by_exe "$SB_CADDY" TERM
+    sleep 1
+    kill_by_exe "$SB_CADDY" KILL
+    close_port "$NAIVE_PORT"
+    [[ -f $SB_DIR/.port80 ]] && close_port 80
+    rm -f "$SB_CADDYFILE" "$SB_DIR/.port80"
+    rm -rf "$SB_DIR/caddy" "$SB_WWW"
+}
+
+add_vless() {
+    if vless_enabled; then
+        warn "Vless 配置已存在"
+        pause
+        return
+    fi
+    need_tty
+    local other=""
+    [[ ${NAIVE_INSTALLED:-0} == 1 ]] && other=$NAIVE_PORT
+    VLESS_PORT=$(ask_port "Vless 端口" "${VLESS_PORT:-55201}" "$other")
+    REALITY_SNI=$(ask_domain "Vless SNI" "${REALITY_SNI:-www.microsoft.com}")
+    [[ -x $SB_CORE ]] || install_core
+    VLESS_UUID=$(gen_uuid)
+    gen_reality
+    VLESS_INSTALLED=1
+    save_meta
+    if install_vless; then
+        save_meta
+        write_outputs
+        ok "Vless 添加完成"
+        show_result
+    else
+        remove_vless_files
+        VLESS_INSTALLED=0
+        VLESS_UUID=""
+        REALITY_PVK=""
+        REALITY_PBK=""
+        save_meta
+        write_outputs
+        warn "Vless 添加失败"
+    fi
+    pause
+}
+
+add_naive() {
+    if naive_enabled; then
+        warn "Naive 配置已存在"
+        pause
+        return
+    fi
+    need_tty
+    local other=""
+    vless_enabled && other=$VLESS_PORT
+    NAIVE_PORT=$(ask_port "Naive 端口" "${NAIVE_PORT:-55301}" "$other")
+    prompt_naive_details
+    NAIVE_INSTALLED=0
+    save_meta
+    if install_naive; then
+        save_meta
+        write_outputs
+        ok "Naive 添加完成"
+        show_result
+    else
+        warn "Naive 添加失败"
+    fi
+    pause
+}
+
+remove_vless() {
+    if ! vless_enabled; then
+        warn "Vless 未安装"
+        pause
+        return
+    fi
+    confirm "删除 Vless 配置？" || return
+    remove_vless_files
+    VLESS_INSTALLED=0
+    VLESS_UUID=""
+    REALITY_PVK=""
+    REALITY_PBK=""
+    save_meta
+    write_outputs
+    ok "Vless 已删除"
+    pause
+}
+
+remove_naive() {
+    if ! naive_enabled; then
+        warn "Naive 未安装"
+        pause
+        return
+    fi
+    confirm "删除 Naive 配置？" || return
+    remove_naive_files
+    NAIVE_INSTALLED=3
+    NAIVE_DOMAIN=""
+    NAIVE_USER=""
+    NAIVE_PASS=""
+    save_meta
+    write_outputs
+    ok "Naive 已删除"
+    pause
+}
+
+addremove_menu() {
+    local c
+    while :; do
+        clear_screen
+        section_header "增删配置"
+        printf '  %s[1]%s 添加 Vless    %s\n' "$C_GREEN" "$C_END" "$(vless_state)"
+        printf '  %s[2]%s 添加 Naive    %s\n' "$C_GREEN" "$C_END" "$(naive_state)"
+        printf '  %s[3]%s 删除 Vless\n' "$C_GREEN" "$C_END"
+        printf '  %s[4]%s 删除 Naive\n' "$C_GREEN" "$C_END"
+        printf '%s------------------------------------------------%s\n' "$C_GREY" "$C_END"
+        printf '  %s[0]%s 返回\n\n' "$C_GREEN" "$C_END"
+        read -rp "请选择: " c
+        case $c in
+        1) add_vless ;;
+        2) add_naive ;;
+        3) remove_vless ;;
+        4) remove_naive ;;
+        0 | "") return ;;
+        esac
+    done
 }
 
 # ---------------------------------------------------------------- Argo
@@ -1768,35 +2011,255 @@ argo_install() {
     }
 }
 
+argo_node_enabled() {
+    [[ -n ${ARGO_NODE_PORT:-} && -n ${ARGO_NODE_UUID:-} && -n ${ARGO_NODE_PATH:-} ]] &&
+        [[ ${ARGO_NODE_PROTOCOL:-} == vless || ${ARGO_NODE_PROTOCOL:-} == vmess ]]
+}
+
+argo_proto_label() {
+    case ${ARGO_NODE_PROTOCOL:-vless} in
+    vmess) printf 'Vmess' ;;
+    *) printf 'Vless' ;;
+    esac
+}
+
+argo_node_name() {
+    local cc
+    if [[ ${ARGO_IP_VERSION:-4} == 6 ]]; then
+        cc=${V6_COUNTRY:-}
+    else
+        cc=${V4_COUNTRY:-}
+    fi
+    [[ -n $cc ]] || cc=xx
+    printf '%s-%s-v%s' "$(printf '%s' "$cc" | tr '[:upper:]' '[:lower:]')" "$(argo_proto_label)" "${ARGO_IP_VERSION:-4}"
+}
+
+pick_port() {
+    local p i
+    for ((i = 0; i < 50; i++)); do
+        p=$((10000 + RANDOM % 50000))
+        port_listening tcp "$p" && continue
+        printf '%s' "$p"
+        return 0
+    done
+    printf '%s' "$((20000 + RANDOM % 20000))"
+}
+
 argo_state() {
     if [[ ! -x $ARGO_BIN ]]; then
         printf '%s○ 未安装%s' "$C_GREY" "$C_END"
     elif argo_running; then
         printf '%s● 运行中%s' "$C_GREEN" "$C_END"
     else
-        printf '%s● 未运行%s' "$C_RED" "$C_END"
+        printf '%s● 已停止%s' "$C_RED" "$C_END"
+    fi
+}
+
+argo_node_state() {
+    if ! argo_node_enabled; then
+        printf '%s○ 未配置%s' "$C_GREY" "$C_END"
+    elif argo_node_running; then
+        printf '%s● 运行中%s' "$C_GREEN" "$C_END"
+    else
+        printf '%s● 已停止%s' "$C_RED" "$C_END"
+    fi
+}
+
+argo_quick_state() {
+    if argo_quick_running && [[ -n ${ARGO_QUICK_HOST:-} ]]; then
+        printf '%s%s%s' "$C_GREEN" "$ARGO_QUICK_HOST" "$C_END"
+    else
+        printf '%s未运行%s' "$C_GREY" "$C_END"
     fi
 }
 
 argo_domain() {
-    local d
-    if [[ -f $ARGO_CFG ]]; then
+    local d=${ARGO_DOMAIN:-}
+    if [[ -z $d && -f $ARGO_CFG ]]; then
         d=$(awk '/^[[:space:]]*-[[:space:]]*hostname:/{print $3; exit}' "$ARGO_CFG")
-        if [[ -n $d ]]; then
-            printf '%s' "$d"
-            return
-        fi
     fi
-    printf '未配置'
+    printf '%s' "${d:-未配置}"
+}
+
+argo_fixed_state() {
+    local d
+    d=$(argo_domain)
+    if [[ $d == 未配置 ]]; then
+        printf '%s%s%s' "$C_GREY" "$d" "$C_END"
+    elif argo_fixed_running; then
+        printf '%s%s%s' "$C_GREEN" "$d" "$C_END"
+    else
+        printf '%s%s%s' "$C_YELLOW" "$d" "$C_END"
+    fi
 }
 
 argo_header() {
-    printf '\n%s================================================%s\n' "$C_CYAN" "$C_END"
-    printf '  %s%sArgo 管理%s  %s·%s  Cloudflare Tunnel\n' \
-        "$C_BOLD" "$C_CYAN" "$C_END" "$C_GREY" "$C_END"
-    printf '  cloudflared: %s\n' "$(argo_state)"
-    printf '  固定隧道: %s\n' "$(argo_domain)"
-    printf '%s================================================%s\n' "$C_CYAN" "$C_END"
+    printf '\n  %s%ssb2%s  %s·%s  %s%sArgo%s\n' \
+        "$C_BOLD" "$C_CYAN" "$C_END" "$C_GREY" "$C_END" "$C_BOLD" "$C_CYAN" "$C_END"
+    printf '  %s──────────────────────────────────────────────%s\n' "$C_GREY" "$C_END"
+    printf '  cloudflared   %s\n' "$(argo_state)"
+    printf '  节点服务      %s\n' "$(argo_node_state)"
+    printf '  快速隧道      %s\n' "$(argo_quick_state)"
+    printf '  固定隧道      %s\n' "$(argo_fixed_state)"
+    printf '  %s──────────────────────────────────────────────%s\n' "$C_GREY" "$C_END"
+}
+
+write_argo_node_config() {
+    if ! argo_node_enabled; then
+        warn "Argo 节点未配置"
+        return 1
+    fi
+    local tmp="$ARGO_NODE_CONFIG.tmp"
+    mkdir -p "$SB_LOG"
+    if [[ $ARGO_NODE_PROTOCOL == vmess ]]; then
+        cat >"$tmp" <<EOF
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true,
+    "output": "$SB_LOG/argo-node.log"
+  },
+  "inbounds": [
+    {
+      "type": "vmess",
+      "tag": "argo-in",
+      "listen": "127.0.0.1",
+      "listen_port": $ARGO_NODE_PORT,
+      "users": [
+        {
+          "name": "sb2",
+          "uuid": "$ARGO_NODE_UUID",
+          "alterId": 0
+        }
+      ],
+      "transport": {
+        "type": "ws",
+        "path": "$ARGO_NODE_PATH"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ]
+}
+EOF
+    else
+        cat >"$tmp" <<EOF
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true,
+    "output": "$SB_LOG/argo-node.log"
+  },
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "argo-in",
+      "listen": "127.0.0.1",
+      "listen_port": $ARGO_NODE_PORT,
+      "users": [
+        {
+          "name": "sb2",
+          "uuid": "$ARGO_NODE_UUID",
+          "flow": ""
+        }
+      ],
+      "transport": {
+        "type": "ws",
+        "path": "$ARGO_NODE_PATH"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ]
+}
+EOF
+    fi
+    if ! "$SB_CORE" check -c "$tmp" >"$SB_DIR/.check.log" 2>&1; then
+        tail -n 5 "$SB_DIR/.check.log"
+        rm -f "$tmp" "$SB_DIR/.check.log"
+        warn "Argo 节点配置校验失败"
+        return 1
+    fi
+    rm -f "$SB_DIR/.check.log"
+    mv -f "$tmp" "$ARGO_NODE_CONFIG"
+    chmod 600 "$ARGO_NODE_CONFIG"
+}
+
+install_argo_node_service() {
+    case $INIT in
+    systemd)
+        cat >"/etc/systemd/system/${SB_ARGO_NODE_SERVICE}.service" <<EOF
+[Unit]
+Description=sb2 argo node (sing-box)
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=$SB_CORE run -c $ARGO_NODE_CONFIG
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        unit_ctl enable "$SB_ARGO_NODE_SERVICE"
+        ;;
+    openrc)
+        cat >"/etc/init.d/${SB_ARGO_NODE_SERVICE}" <<EOF
+#!/sbin/openrc-run
+
+name="$SB_ARGO_NODE_SERVICE"
+description="sb2 argo node (sing-box)"
+
+command="$SB_CORE"
+command_args="run -c $ARGO_NODE_CONFIG"
+command_background=true
+pidfile="/run/${SB_ARGO_NODE_SERVICE}.pid"
+output_log="$SB_LOG/argo-node.out.log"
+error_log="$SB_LOG/argo-node.err.log"
+
+supervisor=supervise-daemon
+
+depend() {
+    need net
+    after firewall
+}
+EOF
+        chmod +x "/etc/init.d/${SB_ARGO_NODE_SERVICE}"
+        unit_ctl enable "$SB_ARGO_NODE_SERVICE"
+        ;;
+    esac
+}
+
+argo_node_restart() {
+    if ! argo_node_enabled; then
+        warn "Argo 节点未配置"
+        return 1
+    fi
+    if argo_node_running; then
+        unit_ctl restart "$SB_ARGO_NODE_SERVICE"
+    else
+        unit_ctl start "$SB_ARGO_NODE_SERVICE"
+    fi
+    if ! wait_port tcp "$ARGO_NODE_PORT"; then
+        warn "Argo 节点服务启动失败"
+        [[ -f $SB_LOG/argo-node.log ]] && tail -n 10 "$SB_LOG/argo-node.log"
+        return 1
+    fi
 }
 
 argo_service() {
@@ -1811,7 +2274,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-ExecStart=$ARGO_BIN tunnel --config $ARGO_CFG run
+ExecStart=$ARGO_BIN --edge-ip-version $ARGO_IP_VERSION --protocol http2 tunnel --config $ARGO_CFG run
 Restart=on-failure
 RestartSec=5
 
@@ -1829,7 +2292,7 @@ name="$SB_ARGO_SERVICE"
 description="sb2 argo tunnel"
 
 command="$ARGO_BIN"
-command_args="tunnel --config $ARGO_CFG run"
+command_args="--edge-ip-version $ARGO_IP_VERSION --protocol http2 tunnel --config $ARGO_CFG run"
 command_background=true
 pidfile="/run/${SB_ARGO_SERVICE}.pid"
 
@@ -1847,9 +2310,20 @@ EOF
 }
 
 argo_svc_start() {
-    unit_ctl start "$SB_ARGO_SERVICE"
+    if [[ ! -f $ARGO_CFG ]]; then
+        warn "固定隧道未配置"
+        return 1
+    fi
+    if [[ -f $ARGO_NODE_CONFIG ]]; then
+        argo_node_restart || return 1
+    fi
+    if argo_fixed_running; then
+        unit_ctl restart "$SB_ARGO_SERVICE"
+    else
+        unit_ctl start "$SB_ARGO_SERVICE"
+    fi
     sleep 2
-    if ! argo_running; then
+    if ! argo_fixed_running; then
         warn "cloudflared 启动失败"
         [[ -f $ARGO_LOG ]] && tail -n 20 "$ARGO_LOG"
         return 1
@@ -1860,22 +2334,164 @@ argo_svc_stop() {
     unit_ctl stop "$SB_ARGO_SERVICE"
 }
 
+argo_quick_stop() {
+    local pid
+    if argo_quick_running; then
+        pid=$(cat "$ARGO_PID" 2>/dev/null)
+        kill "$pid" 2>/dev/null
+        rm -f "$ARGO_PID"
+    fi
+    if [[ -n ${ARGO_QUICK_HOST:-} ]]; then
+        ARGO_QUICK_HOST=""
+        save_meta
+    fi
+}
+
+choose_argo_protocol() {
+    local c
+    while :; do
+        c=$(ask "协议 [1] Vless / [2] Vmess" "1")
+        case $c in
+        1 | Vless | vless)
+            printf 'vless'
+            return 0
+            ;;
+        2 | Vmess | vmess)
+            printf 'vmess'
+            return 0
+            ;;
+        *) tty_red "  请输入 1 或 2" ;;
+        esac
+    done
+}
+
+choose_argo_ipver() {
+    local v
+    while :; do
+        v=$(ask "Argo 边缘 IP 版本 [4/6]" "4")
+        case $v in
+        4)
+            printf '4'
+            return 0
+            ;;
+        6)
+            if [[ -z $IPV6 ]]; then
+                tty_red "  IPv6 不可用，请选择 4"
+                continue
+            fi
+            printf '6'
+            return 0
+            ;;
+        *) tty_red "  请输入 4 或 6" ;;
+        esac
+    done
+}
+
+setup_argo_node() {
+    local proto=$1 ipver=$2
+    [[ -x $SB_CORE ]] || {
+        warn "sing-box 未安装"
+        return 1
+    }
+    ARGO_NODE_PROTOCOL=$proto
+    ARGO_IP_VERSION=$ipver
+    ARGO_NODE_PORT=$(pick_port)
+    ARGO_NODE_UUID=$(gen_uuid)
+    [[ -n $ARGO_NODE_UUID ]] || {
+        warn "生成 UUID 失败"
+        return 1
+    }
+    ARGO_NODE_PATH="/${ARGO_NODE_UUID%%-*}"
+    if [[ $ipver == 6 ]]; then
+        [[ -n $V6_COUNTRY ]] || V6_COUNTRY=$(fetch_country 6) || V6_COUNTRY=""
+    else
+        [[ -n $V4_COUNTRY ]] || V4_COUNTRY=$(fetch_country 4) || V4_COUNTRY=""
+    fi
+    write_argo_node_config || return 1
+    install_argo_node_service
+    argo_node_restart || return 1
+    save_meta
+    return 0
+}
+
+vless_ws_link() {
+    local name=$1 addr=$2 port=$3 host=$4 path=$5 security=$6 params
+    params="encryption=none&security=$security&type=ws&host=$(urlencode "$host")&path=$(urlencode "$path")"
+    [[ $security == tls ]] && params+="&sni=$(urlencode "$host")"
+    printf 'vless://%s@%s:%s?%s#%s\n' "$ARGO_NODE_UUID" "$addr" "$port" "$params" "$(urlencode "$name")"
+}
+
+vmess_ws_link() {
+    local name=$1 addr=$2 port=$3 host=$4 path=$5 tls=$6 json sni=""
+    [[ $tls == tls ]] && sni=$host
+    json=$(printf '{"v":"2","ps":"%s","add":"%s","port":"%s","id":"%s","aid":"0","scy":"auto","net":"ws","type":"none","host":"%s","path":"%s","tls":"%s","sni":"%s"}' \
+        "$(esc "$name")" "$(esc "$addr")" "$port" "$ARGO_NODE_UUID" "$(esc "$host")" "$(esc "$path")" "$tls" "$(esc "$sni")")
+    printf 'vmess://%s\n' "$(printf '%s' "$json" | base64 | tr -d '\n')"
+}
+
+write_argo_links() {
+    local host=$1 name tmp="$ARGO_LINKS.tmp"
+    if [[ -z $host || -z $ARGO_NODE_UUID || -z $ARGO_NODE_PATH ]]; then
+        warn "Argo 节点信息不完整"
+        return 1
+    fi
+    name=$(argo_node_name)
+    {
+        echo "# Argo 节点（${ARGO_NODE_PROTOCOL}）"
+        if [[ $ARGO_NODE_PROTOCOL == vmess ]]; then
+            vmess_ws_link "$name" "$host" 443 "$host" "$ARGO_NODE_PATH" tls
+            vmess_ws_link "${name}-80" "$host" 80 "$host" "$ARGO_NODE_PATH" ""
+        else
+            vless_ws_link "$name" "$host" 443 "$host" "$ARGO_NODE_PATH" tls
+            vless_ws_link "${name}-80" "$host" 80 "$host" "$ARGO_NODE_PATH" none
+        fi
+        echo "# TLS 端口可改为 2053 2083 2087 2096 8443"
+        echo "# 非 TLS 端口可改为 8080 8880 2052 2082 2086 2095（Cloudflare 需关闭 Always Use HTTPS）"
+    } >"$tmp"
+    mv -f "$tmp" "$ARGO_LINKS"
+    chmod 600 "$ARGO_LINKS"
+}
+
+show_argo_result() {
+    if [[ ! -s $ARGO_LINKS ]]; then
+        warn "尚未生成 Argo 节点信息"
+        return 1
+    fi
+    echo
+    echo "========== Argo 节点信息 =========="
+    cat "$ARGO_LINKS"
+    echo
+    echo "节点文件: $ARGO_LINKS"
+    echo "本地入站: 127.0.0.1:$ARGO_NODE_PORT"
+    echo "=================================="
+    echo
+}
+
 argo_quick() {
     section_header "快速隧道"
     argo_install || return 1
-    local p url i
-    read -rp "本地 HTTP 端口 [8080]: " p
-    p=${p:-8080}
-    valid_port "$p" || {
-        warn "端口无效"
+    if argo_fixed_running; then
+        warn "固定隧道正在运行，请先在「状态/启停」中停止固定隧道"
         return 1
-    }
-    if [[ -f $ARGO_PID ]]; then
+    fi
+    unit_remove "$SB_ARGO_SERVICE"
+    rm -f "$ARGO_CFG"
+    ARGO_DOMAIN=""
+    save_meta
+    rm -f "$ARGO_LINKS"
+    local proto ipver host i url
+    proto=$(choose_argo_protocol) || return 1
+    ipver=$(choose_argo_ipver) || return 1
+    if argo_quick_running; then
         kill "$(cat "$ARGO_PID")" 2>/dev/null
         rm -f "$ARGO_PID"
+        sleep 1
     fi
-    nohup "$ARGO_BIN" tunnel --url "http://localhost:$p" --no-autoupdate \
-        >"$ARGO_LOG" 2>&1 &
+    ARGO_QUICK_HOST=""
+    save_meta
+    setup_argo_node "$proto" "$ipver" || return 1
+    nohup "$ARGO_BIN" tunnel --url "http://localhost:$ARGO_NODE_PORT" --no-autoupdate \
+        --edge-ip-version "$ipver" --protocol http2 >"$ARGO_LOG" 2>&1 &
     echo $! >"$ARGO_PID"
     info "等待 Argo 分配地址..."
     for ((i = 0; i < 20; i++)); do
@@ -1883,18 +2499,32 @@ argo_quick() {
         [[ $url ]] && break
         sleep 1
     done
-    if [[ $url ]]; then
-        ok "临时地址: $url"
-        echo "本地端口: $p"
-    else
+    if [[ -z $url ]]; then
         warn "获取地址失败，查看日志: $ARGO_LOG"
+        return 1
     fi
+    host=${url#https://}
+    ARGO_QUICK_HOST=$host
+    save_meta
+    write_argo_links "$host" || return 1
+    ok "快速隧道已启动: https://$host"
+    show_argo_result
+    echo "注意：快速隧道在重启服务器或重新创建后失效"
 }
 
 argo_fixed() {
     section_header "固定隧道"
     argo_install || return 1
-    local domain service name uuid
+    if argo_quick_running; then
+        warn "检测到快速隧道正在运行，已停止快速隧道"
+        argo_quick_stop
+    fi
+    ARGO_QUICK_HOST=""
+    rm -f "$ARGO_LINKS"
+    save_meta
+    local domain name tunnel_id proto ipver
+    proto=$(choose_argo_protocol) || return 1
+    ipver=$(choose_argo_ipver) || return 1
     [[ -f /root/.cloudflared/cert.pem ]] || {
         info "首次使用，请按提示登录 Cloudflare..."
         "$ARGO_BIN" tunnel login || {
@@ -1904,14 +2534,11 @@ argo_fixed() {
     }
     "$ARGO_BIN" tunnel list 2>/dev/null
     echo
-    read -rp "绑定域名（如 sb.example.com）: " domain
-    valid_domain "$domain" || {
-        warn "域名格式不正确"
+    domain=$(ask_domain "绑定域名（如 sb.example.com）" "")
+    [[ -n $domain ]] || {
+        warn "域名不能为空"
         return 1
     }
-    read -rp "本地服务地址 [http://localhost:8080]: " service
-    service=${service:-http://localhost:8080}
-    [[ $service == *://* ]] || service="http://localhost:$service"
     name="sb2-$(tr '[:upper:]' '[:lower:]' <<<"$domain" | tr '.' '-')"
     name=${name:0:40}
     name=${name%-}
@@ -1921,24 +2548,24 @@ argo_fixed() {
             return 1
         }
     fi
-    uuid=$("$ARGO_BIN" tunnel list 2>/dev/null | awk -v n="$name" '$2==n{print $1; exit}')
-    [[ $uuid ]] || {
+    tunnel_id=$("$ARGO_BIN" tunnel list 2>/dev/null | awk -v n="$name" '$2==n{print $1; exit}')
+    [[ $tunnel_id ]] || {
         warn "未找到隧道"
         return 1
     }
-    if [[ ! -f /root/.cloudflared/$uuid.json ]]; then
+    if [[ ! -f /root/.cloudflared/$tunnel_id.json ]]; then
         "$ARGO_BIN" tunnel cleanup "$name" >/dev/null 2>&1
         "$ARGO_BIN" tunnel delete "$name" >/dev/null 2>&1
         "$ARGO_BIN" tunnel create "$name" >/dev/null || {
             warn "重建隧道失败"
             return 1
         }
-        uuid=$("$ARGO_BIN" tunnel list 2>/dev/null | awk -v n="$name" '$2==n{print $1; exit}')
-        [[ $uuid ]] || {
+        tunnel_id=$("$ARGO_BIN" tunnel list 2>/dev/null | awk -v n="$name" '$2==n{print $1; exit}')
+        [[ $tunnel_id ]] || {
             warn "重建隧道失败"
             return 1
         }
-        [[ -f /root/.cloudflared/$uuid.json ]] || {
+        [[ -f /root/.cloudflared/$tunnel_id.json ]] || {
             warn "隧道凭据缺失"
             return 1
         }
@@ -1947,19 +2574,24 @@ argo_fixed() {
         warn "绑定域名失败"
         return 1
     }
+    setup_argo_node "$proto" "$ipver" || return 1
+    ARGO_DOMAIN=$domain
     cat >"$ARGO_CFG" <<EOF
-tunnel: $uuid
-credentials-file: /root/.cloudflared/$uuid.json
+tunnel: $tunnel_id
+credentials-file: /root/.cloudflared/$tunnel_id.json
 
 ingress:
   - hostname: $domain
-    service: $service
+    service: http://localhost:$ARGO_NODE_PORT
   - service: http_status:404
 EOF
     chmod 600 "$ARGO_CFG"
     argo_service
     if argo_svc_start; then
+        save_meta
+        write_argo_links "$domain" || return 1
         ok "固定隧道已启动: https://$domain"
+        show_argo_result
     else
         warn "固定隧道启动失败"
         return 1
@@ -1975,10 +2607,12 @@ argo_status() {
         return
     fi
     printf '  cloudflared: %s\n' "$(argo_state)"
-    printf '  固定隧道: %s\n\n' "$(argo_domain)"
+    printf '  Argo 节点: %s\n' "$(argo_node_state)"
+    printf '  快速隧道: %s\n' "$(argo_quick_state)"
+    printf '  固定隧道: %s\n\n' "$(argo_fixed_state)"
     "$ARGO_BIN" tunnel list 2>/dev/null
     printf '\n%s------------------------------------------------%s\n' "$C_GREY" "$C_END"
-    printf '  %s[1]%s 启动   %s[2]%s 停止   %s[3]%s 重启\n' \
+    printf '  %s[1]%s 启动固定隧道  %s[2]%s 停止全部隧道  %s[3]%s 重启固定隧道\n' \
         "$C_GREEN" "$C_END" "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
     printf '  %s[0]%s 返回\n\n' "$C_GREEN" "$C_END"
     local a
@@ -1989,6 +2623,7 @@ argo_status() {
         ;;
     2)
         argo_svc_stop
+        argo_quick_stop
         ok "已停止"
         ;;
     3)
@@ -2009,27 +2644,48 @@ argo_delete_tunnel() {
         return
     fi
     "$ARGO_BIN" tunnel list 2>/dev/null
-    local name
+    local name current_id del_id
     read -rp "要删除的隧道名称: " name
     [[ -n $name ]] || return
     confirm "确认删除隧道 $name？" || return
-    argo_svc_stop
+    current_id=$(awk '/^tunnel:/{print $2; exit}' "$ARGO_CFG" 2>/dev/null)
+    del_id=$("$ARGO_BIN" tunnel list 2>/dev/null | awk -v n="$name" '$2==n{print $1; exit}')
     "$ARGO_BIN" tunnel cleanup "$name" >/dev/null 2>&1
     "$ARGO_BIN" tunnel delete "$name" >/dev/null 2>&1
-    rm -f "$ARGO_CFG"
+    if [[ -n $current_id && $current_id == "$del_id" ]]; then
+        argo_svc_stop
+        rm -f "$ARGO_CFG"
+        ARGO_DOMAIN=""
+        save_meta
+        if ! argo_quick_running; then
+            rm -f "$ARGO_LINKS"
+        fi
+    fi
     ok "已删除隧道: $name"
 }
 
 argo_uninstall() {
     clear_screen
     section_header "卸载 Argo"
-    confirm "卸载 Argo（保留节点）？" || return
+    confirm "卸载 Argo（保留 Vless/Naive 主节点）？" || return
     unit_remove "$SB_ARGO_SERVICE"
+    unit_remove "$SB_ARGO_NODE_SERVICE"
     kill_by_exe "$ARGO_BIN" TERM
+    kill_by_pattern "$SB_CORE run -c $ARGO_NODE_CONFIG" TERM
     sleep 1
     kill_by_exe "$ARGO_BIN" KILL
-    rm -f "$ARGO_BIN" "$ARGO_CFG" "$ARGO_LOG" "$ARGO_PID" "/run/${SB_ARGO_SERVICE}.pid"
+    kill_by_pattern "$SB_CORE run -c $ARGO_NODE_CONFIG" KILL
+    rm -f "$ARGO_BIN" "$ARGO_CFG" "$ARGO_LOG" "$ARGO_PID" "$ARGO_NODE_CONFIG" "$ARGO_LINKS" \
+        "/run/${SB_ARGO_SERVICE}.pid" "/run/${SB_ARGO_NODE_SERVICE}.pid"
     rm -rf /root/.cloudflared /etc/cloudflared /root/.cache/cloudflared
+    ARGO_NODE_PORT=""
+    ARGO_NODE_PROTOCOL=""
+    ARGO_NODE_UUID=""
+    ARGO_NODE_PATH=""
+    ARGO_IP_VERSION="4"
+    ARGO_QUICK_HOST=""
+    ARGO_DOMAIN=""
+    save_meta
     ok "Argo 已卸载"
 }
 
@@ -2091,6 +2747,7 @@ delete_all() {
     unit_remove "$SB_SERVICE"
     unit_remove "$SB_NAIVE_SERVICE"
     unit_remove "$SB_ARGO_SERVICE"
+    unit_remove "$SB_ARGO_NODE_SERVICE"
 
     kill_by_exe "$SB_CORE" TERM
     kill_by_exe "$SB_CADDY" TERM
@@ -2115,12 +2772,16 @@ delete_all() {
     rm -f "$SB_BIN" /usr/bin/sb2
     rm -f "/etc/systemd/system/${SB_SERVICE}.service" \
         "/etc/systemd/system/${SB_NAIVE_SERVICE}.service" \
-        "/etc/systemd/system/${SB_ARGO_SERVICE}.service"
+        "/etc/systemd/system/${SB_ARGO_SERVICE}.service" \
+        "/etc/systemd/system/${SB_ARGO_NODE_SERVICE}.service"
     rm -f "/etc/systemd/system/multi-user.target.wants/${SB_SERVICE}.service" \
         "/etc/systemd/system/multi-user.target.wants/${SB_NAIVE_SERVICE}.service" \
-        "/etc/systemd/system/multi-user.target.wants/${SB_ARGO_SERVICE}.service"
-    rm -f "/etc/init.d/${SB_SERVICE}" "/etc/init.d/${SB_NAIVE_SERVICE}" "/etc/init.d/${SB_ARGO_SERVICE}"
-    rm -f "/run/${SB_SERVICE}.pid" "/run/${SB_NAIVE_SERVICE}.pid" "/run/${SB_ARGO_SERVICE}.pid"
+        "/etc/systemd/system/multi-user.target.wants/${SB_ARGO_SERVICE}.service" \
+        "/etc/systemd/system/multi-user.target.wants/${SB_ARGO_NODE_SERVICE}.service"
+    rm -f "/etc/init.d/${SB_SERVICE}" "/etc/init.d/${SB_NAIVE_SERVICE}" "/etc/init.d/${SB_ARGO_SERVICE}" \
+        "/etc/init.d/${SB_ARGO_NODE_SERVICE}"
+    rm -f "/run/${SB_SERVICE}.pid" "/run/${SB_NAIVE_SERVICE}.pid" "/run/${SB_ARGO_SERVICE}.pid" \
+        "/run/${SB_ARGO_NODE_SERVICE}.pid"
     rm -rf "$SB_DIR" /var/log/sb2
     rm -rf /root/.cloudflared /etc/cloudflared /root/.cache/cloudflared
     if [[ $INIT == systemd ]]; then
@@ -2133,7 +2794,8 @@ delete_all() {
     hash -r 2>/dev/null || true
 
     for p in "$SB_DIR" "$SB_BIN" /root/.cloudflared "/etc/systemd/system/${SB_SERVICE}.service" \
-        "/etc/systemd/system/${SB_NAIVE_SERVICE}.service" "/etc/systemd/system/${SB_ARGO_SERVICE}.service"; do
+        "/etc/systemd/system/${SB_NAIVE_SERVICE}.service" "/etc/systemd/system/${SB_ARGO_SERVICE}.service" \
+        "/etc/systemd/system/${SB_ARGO_NODE_SERVICE}.service"; do
         if [[ -e $p || -L $p ]]; then
             left+=("$p")
         fi
@@ -2155,8 +2817,10 @@ delete_all() {
 }
 
 # ---------------------------------------------------------------- 主菜单
-service_state() {
-    if is_running; then
+vless_state() {
+    if ! vless_enabled; then
+        printf '%s○ 未安装%s' "$C_GREY" "$C_END"
+    elif is_running; then
         printf '%s● 运行中%s' "$C_GREEN" "$C_END"
     else
         printf '%s● 已停止%s' "$C_RED" "$C_END"
@@ -2164,7 +2828,7 @@ service_state() {
 }
 
 naive_state() {
-    if [[ ${NAIVE_INSTALLED:-0} != 1 ]]; then
+    if ! naive_enabled; then
         printf '%s○ 未安装%s' "$C_GREY" "$C_END"
     elif naive_running; then
         printf '%s● 运行中%s' "$C_GREEN" "$C_END"
@@ -2177,8 +2841,8 @@ menu_header() {
     printf '\n  %s%ssb2%s  %s·%s  %ssing-box %s%s\n' \
         "$C_BOLD" "$C_CYAN" "$C_END" "$C_GREY" "$C_END" "$C_GREY" "$(core_ver)" "$C_END"
     printf '  %s──────────────────────────────────────────────%s\n' "$C_GREY" "$C_END"
-    printf '  %-14s %s%-10s%s  %s\n' "VLESS-REALITY" "$C_GREY" "${VLESS_PORT}/tcp" "$C_END" "$(service_state)"
-    printf '  %-14s %s%-10s%s  %s\n' "NaiveProxy" "$C_GREY" "${NAIVE_PORT}/tcp" "$C_END" "$(naive_state)"
+    printf '  %-14s %s%-10s%s  %s\n' "Vless" "$C_GREY" "${VLESS_PORT}/tcp" "$C_END" "$(vless_state)"
+    printf '  %-14s %s%-10s%s  %s\n' "Naive" "$C_GREY" "${NAIVE_PORT}/tcp" "$C_END" "$(naive_state)"
     printf '  %s──────────────────────────────────────────────%s\n' "$C_GREY" "$C_END"
 }
 
@@ -2195,11 +2859,12 @@ menu() {
     while :; do
         clear_screen
         menu_header
-        printf '  %s[1]%s 更新脚本        %s[4]%s 重新生成配置\n' \
+        printf '  %s[1]%s 更新脚本        %s[4]%s 增删配置\n' \
             "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
-        printf '  %s[2]%s 配置信息        %s[5]%s Argo 管理\n' \
+        printf '  %s[2]%s 配置信息        %s[5]%s 重新生成配置\n' \
             "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
-        printf '  %s[3]%s 修改配置\n' "$C_GREEN" "$C_END"
+        printf '  %s[3]%s 修改配置        %s[6]%s Argo 管理\n' \
+            "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
         printf '%s------------------------------------------------%s\n' "$C_GREY" "$C_END"
         printf '  %s[88]%s 删除脚本      %s[0]%s 退出脚本\n\n' \
             "$C_RED" "$C_END" "$C_GREEN" "$C_END"
@@ -2208,8 +2873,9 @@ menu() {
         1) update_script; pause ;;
         2) show_info; pause ;;
         3) modify_menu ;;
-        4) regenerate ;;
-        5) argo_menu ;;
+        4) addremove_menu ;;
+        5) regenerate ;;
+        6) argo_menu ;;
         88) delete_all ;;
         0 | "") show_result; echo "已退出"; return ;;
         esac
