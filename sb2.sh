@@ -43,6 +43,8 @@ REALITY_PVK=""
 REALITY_PBK=""
 IPV4=""
 IPV6=""
+V4_COUNTRY=""
+V6_COUNTRY=""
 
 CADDY_NAIVE_URL="https://github.com/klzgrad/forwardproxy/releases/download/v2.11.7-naive2/caddy-forwardproxy-naive.tar.xz"
 
@@ -424,6 +426,40 @@ fetch_ip() {
     return 1
 }
 
+fetch_country() {
+    local v=$1 cc url
+    for url in "https://www.cloudflare.com/cdn-cgi/trace" "https://one.one.one.one/cdn-cgi/trace"; do
+        cc=$(curl -"$v" -fsS --max-time 6 "$url" 2>/dev/null |
+            sed -n 's/^loc=//p' | head -n1 | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+        if [[ $cc =~ ^[a-z]{2}$ && $cc != xx ]]; then
+            printf '%s' "$cc"
+            return 0
+        fi
+    done
+    for url in "https://ipinfo.io/country" "https://ipapi.co/country/"; do
+        cc=$(curl -"$v" -fsS --max-time 6 "$url" 2>/dev/null |
+            tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+        if [[ $cc =~ ^[a-z]{2}$ && $cc != xx ]]; then
+            printf '%s' "$cc"
+            return 0
+        fi
+    done
+    return 1
+}
+
+refresh_countries() {
+    if [[ -n $IPV4 ]]; then
+        V4_COUNTRY=$(fetch_country 4) || V4_COUNTRY=""
+    else
+        V4_COUNTRY=""
+    fi
+    if [[ -n $IPV6 ]]; then
+        V6_COUNTRY=$(fetch_country 6) || V6_COUNTRY=""
+    else
+        V6_COUNTRY=""
+    fi
+}
+
 refresh_ips() {
     local v4 v6
     v4=$(fetch_ip 4) || v4=""
@@ -431,6 +467,7 @@ refresh_ips() {
     [[ -n $v4 ]] && IPV4=$v4
     [[ -n $v6 ]] && IPV6=$v6
     [[ -z $IPV4 && -z $IPV6 ]] && return 1
+    refresh_countries
     return 0
 }
 
@@ -439,9 +476,11 @@ check_naive_ipv6() {
     v6=$(fetch_ip 6) || v6=""
     if [[ -n $v6 ]]; then
         IPV6=$v6
+        [[ -n $V6_COUNTRY ]] || V6_COUNTRY=$(fetch_country 6) || V6_COUNTRY=""
         return 0
     fi
     IPV6=""
+    V6_COUNTRY=""
     warn "IPv6 不可用，跳过 IPv6 节点创建"
     return 1
 }
@@ -533,6 +572,8 @@ save_meta() {
         printf 'NAIVE_INSTALLED=%q\n' "$NAIVE_INSTALLED"
         printf 'IPV4=%q\n' "$IPV4"
         printf 'IPV6=%q\n' "$IPV6"
+        printf 'V4_COUNTRY=%q\n' "$V4_COUNTRY"
+        printf 'V6_COUNTRY=%q\n' "$V6_COUNTRY"
     } >"$SB_META.tmp"
     mv -f "$SB_META.tmp" "$SB_META"
     chmod 600 "$SB_META"
@@ -548,6 +589,7 @@ load_meta() {
     : "${NAIVE_DOMAIN:=}" "${NAIVE_USER:=}" "${NAIVE_PASS:=}"
     : "${NAIVE_INSTALLED:=0}"
     : "${IPV4:=}" "${IPV6:=}"
+    : "${V4_COUNTRY:=}" "${V6_COUNTRY:=}"
 }
 
 # ---------------------------------------------------------------- sing-box 配置
@@ -727,13 +769,24 @@ naive_selftest() {
 }
 
 # ---------------------------------------------------------------- 输出文件
+node_name() {
+    local proto=$1 ver=$2 cc
+    if [[ $ver == v4 ]]; then
+        cc=${V4_COUNTRY:-}
+    else
+        cc=${V6_COUNTRY:-}
+    fi
+    [[ -n $cc ]] || cc=xx
+    printf '%s-%s-%s' "$(printf '%s' "$cc" | tr '[:upper:]' '[:lower:]')" "$proto" "$ver"
+}
+
 vless_link() {
-    printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&type=tcp#VLESS-REALITY-%s\n' \
+    printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&type=tcp#%s\n' \
         "$VLESS_UUID" "$1" "$VLESS_PORT" "$REALITY_SNI" "$(urlencode "$REALITY_PBK")" "$2"
 }
 
 naive_link() {
-    printf 'naive+https://%s:%s@%s:%s?sni=%s#Naive-%s\n' \
+    printf 'naive+https://%s:%s@%s:%s?sni=%s#%s\n' \
         "$(urlencode "$NAIVE_USER")" "$(urlencode "$NAIVE_PASS")" "$1" "$NAIVE_PORT" "$NAIVE_DOMAIN" "$2"
 }
 
@@ -743,9 +796,9 @@ write_links() {
     if [[ -n $IPV4 ]]; then
         {
             echo "#V4"
-            vless_link "$IPV4" V4
+            vless_link "$IPV4" "$(node_name Vless v4)"
             if naive_enabled; then
-                naive_link "$NAIVE_DOMAIN" V4
+                naive_link "$NAIVE_DOMAIN" "$(node_name Naive v4)"
             fi
         } >>"$tmp"
     fi
@@ -753,9 +806,9 @@ write_links() {
         [[ -n $IPV4 ]] && echo >>"$tmp"
         {
             echo "#V6"
-            vless_link "[$IPV6]" V6
+            vless_link "[$IPV6]" "$(node_name Vless v6)"
             if naive_enabled; then
-                naive_link "[$IPV6]" V6
+                naive_link "[$IPV6]" "$(node_name Naive v6)"
             fi
         } >>"$tmp"
     fi
@@ -806,12 +859,12 @@ dns:
 proxies:
 EOF
         if [[ -n $IPV4 ]]; then
-            yaml_vless "VLESS-REALITY-V4" "$IPV4"
-            names+=("VLESS-REALITY-V4")
+            yaml_vless "$(node_name Vless v4)" "$IPV4"
+            names+=("$(node_name Vless v4)")
         fi
         if [[ -n $IPV6 ]]; then
-            yaml_vless "VLESS-REALITY-V6" "$IPV6"
-            names+=("VLESS-REALITY-V6")
+            yaml_vless "$(node_name Vless v6)" "$IPV6"
+            names+=("$(node_name Vless v6)")
         fi
         echo "proxy-groups:"
         echo "  - name: PROXY"
@@ -893,19 +946,19 @@ build_client_nodes() {
     CLIENT_NAMES=()
     CLIENT_NODES=()
     if [[ -n $IPV4 ]]; then
-        CLIENT_NAMES+=("VLESS-REALITY-V4")
-        CLIENT_NODES+=("$(json_vless "VLESS-REALITY-V4" "$IPV4")")
+        CLIENT_NAMES+=("$(node_name Vless v4)")
+        CLIENT_NODES+=("$(json_vless "$(node_name Vless v4)" "$IPV4")")
         if naive_enabled; then
-            CLIENT_NAMES+=("Naive-V4")
-            CLIENT_NODES+=("$(json_naive "Naive-V4" "$NAIVE_DOMAIN")")
+            CLIENT_NAMES+=("$(node_name Naive v4)")
+            CLIENT_NODES+=("$(json_naive "$(node_name Naive v4)" "$NAIVE_DOMAIN")")
         fi
     fi
     if [[ -n $IPV6 ]]; then
-        CLIENT_NAMES+=("VLESS-REALITY-V6")
-        CLIENT_NODES+=("$(json_vless "VLESS-REALITY-V6" "$IPV6")")
+        CLIENT_NAMES+=("$(node_name Vless v6)")
+        CLIENT_NODES+=("$(json_vless "$(node_name Vless v6)" "$IPV6")")
         if naive_enabled; then
-            CLIENT_NAMES+=("Naive-V6")
-            CLIENT_NODES+=("$(json_naive "Naive-V6" "$IPV6")")
+            CLIENT_NAMES+=("$(node_name Naive v6)")
+            CLIENT_NODES+=("$(json_naive "$(node_name Naive v6)" "$IPV6")")
         fi
     fi
 }
@@ -978,6 +1031,10 @@ write_outputs() {
 }
 
 show_result() {
+    if [[ ! -f $SB_LINKS ]]; then
+        warn "尚未生成分享链接，请稍后重试或重新生成配置"
+        return 1
+    fi
     echo
     echo "========== 分享链接 =========="
     cat "$SB_LINKS"
@@ -1387,14 +1444,14 @@ do_install() {
 
     if [[ -f $SB_META ]]; then
         load_meta
-        IPV4="" IPV6=""
+        IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
         refresh_ips || true
         [[ -z $IPV4 && -z $IPV6 ]] && err "无法获取公网 IP，请检查网络"
         if [[ ${NAIVE_INSTALLED:-0} != 1 && -z $NAIVE_DOMAIN ]]; then
             prompt_naive_params
         fi
     else
-        IPV4="" IPV6=""
+        IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
         refresh_ips || err "无法获取公网 IP，请检查网络"
         prompt_install_params
         NAIVE_INSTALLED=0
@@ -1421,6 +1478,7 @@ do_install() {
     write_outputs || warn "客户端配置生成失败"
     remove_old_shortcuts
     ok "安装完成，输入 sb2 进入主菜单"
+    show_result
 }
 
 # ---------------------------------------------------------------- 菜单功能
@@ -1656,7 +1714,7 @@ regenerate() {
         return
     fi
     info "重新生成节点..."
-    IPV4="" IPV6=""
+    IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
     refresh_ips || true
     if [[ -z $IPV4 && -z $IPV6 ]]; then
         warn "无法获取公网 IP"
@@ -2116,13 +2174,12 @@ naive_state() {
 }
 
 menu_header() {
-    printf '\n%s================================================%s\n' "$C_CYAN" "$C_END"
-    printf '  %s%ssb2%s  %s·%s  sing-box %s\n' \
-        "$C_BOLD" "$C_CYAN" "$C_END" "$C_GREY" "$C_END" "$(core_ver)"
-    printf '  %sVLESS-REALITY%s %s/tcp    %sNaiveProxy%s %s/tcp\n' \
-        "$C_GREEN" "$C_END" "$VLESS_PORT" "$C_GREEN" "$C_END" "$NAIVE_PORT"
-    printf '  服务: %s    Naive: %s\n' "$(service_state)" "$(naive_state)"
-    printf '%s================================================%s\n' "$C_CYAN" "$C_END"
+    printf '\n  %s%ssb2%s  %s·%s  %ssing-box %s%s\n' \
+        "$C_BOLD" "$C_CYAN" "$C_END" "$C_GREY" "$C_END" "$C_GREY" "$(core_ver)" "$C_END"
+    printf '  %s──────────────────────────────────────────────%s\n' "$C_GREY" "$C_END"
+    printf '  %-14s %s%-10s%s  %s\n' "VLESS-REALITY" "$C_GREY" "${VLESS_PORT}/tcp" "$C_END" "$(service_state)"
+    printf '  %-14s %s%-10s%s  %s\n' "NaiveProxy" "$C_GREY" "${NAIVE_PORT}/tcp" "$C_END" "$(naive_state)"
+    printf '  %s──────────────────────────────────────────────%s\n' "$C_GREY" "$C_END"
 }
 
 section_header() {
@@ -2154,7 +2211,7 @@ menu() {
         4) regenerate ;;
         5) argo_menu ;;
         88) delete_all ;;
-        0 | "") echo "已退出"; return ;;
+        0 | "") show_result; echo "已退出"; return ;;
         esac
     done
 }
@@ -2180,6 +2237,11 @@ main() {
     detect_arch
     detect_init
     load_meta
+    if [[ -n $IPV4 && -z $V4_COUNTRY ]] || [[ -n $IPV6 && -z $V6_COUNTRY ]]; then
+        refresh_countries
+        save_meta
+        write_outputs >/dev/null 2>&1 || true
+    fi
     menu
 }
 

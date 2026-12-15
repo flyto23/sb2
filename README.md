@@ -6,6 +6,7 @@
 - 安装时依次询问 VLESS 端口（默认 `55201`）、Naive 端口（默认 `55301`）等必要参数
 - 参数确认后，先创建 VLESS，再创建 NaiveProxy
 - 安装过程只输出简短结果，例如 `vless安装完成`、`naive安装完成`
+- 脚本运行结束后展示分享链接和文件位置
 - 统一配置目录：`/etc/sb2`
 - 快捷命令：`sb2`，直接进入主菜单
 - 自动检测 IPv6；不可用时提示并跳过所有 IPv6 节点
@@ -88,6 +89,20 @@ sb2
 | `/etc/sb2/log/` | 运行日志 |
 
 服务名：`sb2`（sing-box）、`sb2-naive`（Caddy）、`sb2-argo`（Argo）；OpenRC 下为同名服务。
+
+## 节点命名
+
+节点名称统一为：`IP国家码-协议-v4/v6`，例如：
+
+```text
+jp-Vless-v6
+jp-Naive-v6
+```
+
+- 国家码通过服务器公网 IP 的归属地查询获取，IPv4 和 IPv6 分别查询
+- 协议名为 `Vless` / `Naive`，后缀为 `v4` / `v6`
+- 查询失败时国家码使用 `xx`，例如 `xx-Vless-v4`
+- `links.txt`、`clash.yaml`、`sing-box.json`、`throne.json` 使用同一套节点名称
 
 ## VLESS 和 Naive 能放在同一个配置文件里吗？
 
