@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v1.1.0"
+SB_VER="v1.1.1"
 SB_REPO="flyto23/sb2"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb2.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb2.sh?ref=main"
@@ -50,7 +50,6 @@ IPV6=""
 V4_COUNTRY=""
 V6_COUNTRY=""
 ARGO_NODE_PORT=""
-ARGO_NODE_PROTOCOL=""
 ARGO_NODE_UUID=""
 ARGO_NODE_PATH=""
 ARGO_IP_VERSION="4"
@@ -591,7 +590,6 @@ save_meta() {
         printf 'V4_COUNTRY=%q\n' "$V4_COUNTRY"
         printf 'V6_COUNTRY=%q\n' "$V6_COUNTRY"
         printf 'ARGO_NODE_PORT=%q\n' "$ARGO_NODE_PORT"
-        printf 'ARGO_NODE_PROTOCOL=%q\n' "$ARGO_NODE_PROTOCOL"
         printf 'ARGO_NODE_UUID=%q\n' "$ARGO_NODE_UUID"
         printf 'ARGO_NODE_PATH=%q\n' "$ARGO_NODE_PATH"
         printf 'ARGO_IP_VERSION=%q\n' "$ARGO_IP_VERSION"
@@ -614,7 +612,7 @@ load_meta() {
     : "${VLESS_INSTALLED:=1}"
     : "${IPV4:=}" "${IPV6:=}"
     : "${V4_COUNTRY:=}" "${V6_COUNTRY:=}"
-    : "${ARGO_NODE_PORT:=}" "${ARGO_NODE_PROTOCOL:=}" "${ARGO_NODE_UUID:=}" "${ARGO_NODE_PATH:=}"
+    : "${ARGO_NODE_PORT:=}" "${ARGO_NODE_UUID:=}" "${ARGO_NODE_PATH:=}"
     : "${ARGO_IP_VERSION:=4}" "${ARGO_QUICK_HOST:=}" "${ARGO_DOMAIN:=}"
 }
 
@@ -2012,15 +2010,7 @@ argo_install() {
 }
 
 argo_node_enabled() {
-    [[ -n ${ARGO_NODE_PORT:-} && -n ${ARGO_NODE_UUID:-} && -n ${ARGO_NODE_PATH:-} ]] &&
-        [[ ${ARGO_NODE_PROTOCOL:-} == vless || ${ARGO_NODE_PROTOCOL:-} == vmess ]]
-}
-
-argo_proto_label() {
-    case ${ARGO_NODE_PROTOCOL:-vless} in
-    vmess) printf 'Vmess' ;;
-    *) printf 'Vless' ;;
-    esac
+    [[ -n ${ARGO_NODE_PORT:-} && -n ${ARGO_NODE_UUID:-} && -n ${ARGO_NODE_PATH:-} ]]
 }
 
 argo_node_name() {
@@ -2031,7 +2021,7 @@ argo_node_name() {
         cc=${V4_COUNTRY:-}
     fi
     [[ -n $cc ]] || cc=xx
-    printf '%s-%s-v%s' "$(printf '%s' "$cc" | tr '[:upper:]' '[:lower:]')" "$(argo_proto_label)" "${ARGO_IP_VERSION:-4}"
+    printf '%s-Vless-v%s' "$(printf '%s' "$cc" | tr '[:upper:]' '[:lower:]')" "${ARGO_IP_VERSION:-4}"
 }
 
 pick_port() {
@@ -2111,43 +2101,7 @@ write_argo_node_config() {
     fi
     local tmp="$ARGO_NODE_CONFIG.tmp"
     mkdir -p "$SB_LOG"
-    if [[ $ARGO_NODE_PROTOCOL == vmess ]]; then
-        cat >"$tmp" <<EOF
-{
-  "log": {
-    "level": "warn",
-    "timestamp": true,
-    "output": "$SB_LOG/argo-node.log"
-  },
-  "inbounds": [
-    {
-      "type": "vmess",
-      "tag": "argo-in",
-      "listen": "127.0.0.1",
-      "listen_port": $ARGO_NODE_PORT,
-      "users": [
-        {
-          "name": "sb2",
-          "uuid": "$ARGO_NODE_UUID",
-          "alterId": 0
-        }
-      ],
-      "transport": {
-        "type": "ws",
-        "path": "$ARGO_NODE_PATH"
-      }
-    }
-  ],
-  "outbounds": [
-    {
-      "type": "direct",
-      "tag": "direct"
-    }
-  ]
-}
-EOF
-    else
-        cat >"$tmp" <<EOF
+    cat >"$tmp" <<EOF
 {
   "log": {
     "level": "warn",
@@ -2181,7 +2135,6 @@ EOF
   ]
 }
 EOF
-    fi
     if ! "$SB_CORE" check -c "$tmp" >"$SB_DIR/.check.log" 2>&1; then
         tail -n 5 "$SB_DIR/.check.log"
         rm -f "$tmp" "$SB_DIR/.check.log"
@@ -2347,24 +2300,6 @@ argo_quick_stop() {
     fi
 }
 
-choose_argo_protocol() {
-    local c
-    while :; do
-        c=$(ask "协议 [1] Vless / [2] Vmess" "1")
-        case $c in
-        1 | Vless | vless)
-            printf 'vless'
-            return 0
-            ;;
-        2 | Vmess | vmess)
-            printf 'vmess'
-            return 0
-            ;;
-        *) tty_red "  请输入 1 或 2" ;;
-        esac
-    done
-}
-
 choose_argo_ipver() {
     local v
     while :; do
@@ -2388,12 +2323,11 @@ choose_argo_ipver() {
 }
 
 setup_argo_node() {
-    local proto=$1 ipver=$2
+    local ipver=$1
     [[ -x $SB_CORE ]] || {
         warn "sing-box 未安装"
         return 1
     }
-    ARGO_NODE_PROTOCOL=$proto
     ARGO_IP_VERSION=$ipver
     ARGO_NODE_PORT=$(pick_port)
     ARGO_NODE_UUID=$(gen_uuid)
@@ -2421,14 +2355,6 @@ vless_ws_link() {
     printf 'vless://%s@%s:%s?%s#%s\n' "$ARGO_NODE_UUID" "$addr" "$port" "$params" "$(urlencode "$name")"
 }
 
-vmess_ws_link() {
-    local name=$1 addr=$2 port=$3 host=$4 path=$5 tls=$6 json sni=""
-    [[ $tls == tls ]] && sni=$host
-    json=$(printf '{"v":"2","ps":"%s","add":"%s","port":"%s","id":"%s","aid":"0","scy":"auto","net":"ws","type":"none","host":"%s","path":"%s","tls":"%s","sni":"%s"}' \
-        "$(esc "$name")" "$(esc "$addr")" "$port" "$ARGO_NODE_UUID" "$(esc "$host")" "$(esc "$path")" "$tls" "$(esc "$sni")")
-    printf 'vmess://%s\n' "$(printf '%s' "$json" | base64 | tr -d '\n')"
-}
-
 write_argo_links() {
     local host=$1 name tmp="$ARGO_LINKS.tmp"
     if [[ -z $host || -z $ARGO_NODE_UUID || -z $ARGO_NODE_PATH ]]; then
@@ -2437,14 +2363,9 @@ write_argo_links() {
     fi
     name=$(argo_node_name)
     {
-        echo "# Argo 节点（${ARGO_NODE_PROTOCOL}）"
-        if [[ $ARGO_NODE_PROTOCOL == vmess ]]; then
-            vmess_ws_link "$name" "$host" 443 "$host" "$ARGO_NODE_PATH" tls
-            vmess_ws_link "${name}-80" "$host" 80 "$host" "$ARGO_NODE_PATH" ""
-        else
-            vless_ws_link "$name" "$host" 443 "$host" "$ARGO_NODE_PATH" tls
-            vless_ws_link "${name}-80" "$host" 80 "$host" "$ARGO_NODE_PATH" none
-        fi
+        echo "# Argo 节点（Vless）"
+        vless_ws_link "$name" "$host" 443 "$host" "$ARGO_NODE_PATH" tls
+        vless_ws_link "${name}-80" "$host" 80 "$host" "$ARGO_NODE_PATH" none
         echo "# TLS 端口可改为 2053 2083 2087 2096 8443"
         echo "# 非 TLS 端口可改为 8080 8880 2052 2082 2086 2095（Cloudflare 需关闭 Always Use HTTPS）"
     } >"$tmp"
@@ -2479,8 +2400,7 @@ argo_quick() {
     ARGO_DOMAIN=""
     save_meta
     rm -f "$ARGO_LINKS"
-    local proto ipver host i url
-    proto=$(choose_argo_protocol) || return 1
+    local ipver host i url
     ipver=$(choose_argo_ipver) || return 1
     if argo_quick_running; then
         kill "$(cat "$ARGO_PID")" 2>/dev/null
@@ -2489,7 +2409,7 @@ argo_quick() {
     fi
     ARGO_QUICK_HOST=""
     save_meta
-    setup_argo_node "$proto" "$ipver" || return 1
+    setup_argo_node "$ipver" || return 1
     nohup "$ARGO_BIN" tunnel --url "http://localhost:$ARGO_NODE_PORT" --no-autoupdate \
         --edge-ip-version "$ipver" --protocol http2 >"$ARGO_LOG" 2>&1 &
     echo $! >"$ARGO_PID"
@@ -2522,8 +2442,7 @@ argo_fixed() {
     ARGO_QUICK_HOST=""
     rm -f "$ARGO_LINKS"
     save_meta
-    local domain name tunnel_id proto ipver
-    proto=$(choose_argo_protocol) || return 1
+    local domain name tunnel_id ipver
     ipver=$(choose_argo_ipver) || return 1
     [[ -f /root/.cloudflared/cert.pem ]] || {
         info "首次使用，请按提示登录 Cloudflare..."
@@ -2574,7 +2493,7 @@ argo_fixed() {
         warn "绑定域名失败"
         return 1
     }
-    setup_argo_node "$proto" "$ipver" || return 1
+    setup_argo_node "$ipver" || return 1
     ARGO_DOMAIN=$domain
     cat >"$ARGO_CFG" <<EOF
 tunnel: $tunnel_id
@@ -2679,7 +2598,6 @@ argo_uninstall() {
         "/run/${SB_ARGO_SERVICE}.pid" "/run/${SB_ARGO_NODE_SERVICE}.pid"
     rm -rf /root/.cloudflared /etc/cloudflared /root/.cache/cloudflared
     ARGO_NODE_PORT=""
-    ARGO_NODE_PROTOCOL=""
     ARGO_NODE_UUID=""
     ARGO_NODE_PATH=""
     ARGO_IP_VERSION="4"
@@ -2694,9 +2612,9 @@ argo_menu() {
     while :; do
         clear_screen
         argo_header
-        printf '  %s[1]%s 快速隧道      %s[2]%s 固定隧道\n' \
+        printf '  %s[1]%s 快速隧道        %s[2]%s 固定隧道\n' \
             "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
-        printf '  %s[3]%s 状态/启停     %s[4]%s 删除隧道\n' \
+        printf '  %s[3]%s 状态/启停       %s[4]%s 删除隧道\n' \
             "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
         printf '  %s[5]%s 卸载 Argo\n' "$C_GREEN" "$C_END"
         printf '%s------------------------------------------------%s\n' "$C_GREY" "$C_END"
@@ -2877,7 +2795,7 @@ menu() {
         5) regenerate ;;
         6) argo_menu ;;
         88) delete_all ;;
-        0 | "") show_result; echo "已退出"; return ;;
+        0 | "") echo "已退出"; return ;;
         esac
     done
 }
