@@ -2756,8 +2756,8 @@ naive_state() {
 }
 
 menu_header() {
-    printf '\n  %s%ssb2%s  %s·%s  %ssing-box %s%s\n' \
-        "$C_BOLD" "$C_CYAN" "$C_END" "$C_GREY" "$C_END" "$C_GREY" "$(core_ver)" "$C_END"
+    printf '\n  %s%ssb2%s %s%s%s  %s·%s  %ssing-box %s%s\n' \
+        "$C_BOLD" "$C_CYAN" "$C_END" "$C_GREY" "$SB_VER" "$C_END" "$C_GREY" "$C_END" "$C_GREY" "$(core_ver)" "$C_END"
     printf '  %s──────────────────────────────────────────────%s\n' "$C_GREY" "$C_END"
     printf '  %-14s %s%-10s%s  %s\n' "Vless" "$C_GREY" "${VLESS_PORT}/tcp" "$C_END" "$(vless_state)"
     printf '  %-14s %s%-10s%s  %s\n' "Naive" "$C_GREY" "${NAIVE_PORT}/tcp" "$C_END" "$(naive_state)"
