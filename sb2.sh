@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v1.1.1"
+SB_VER="v1.1.2"
 SB_REPO="flyto23/sb2"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb2.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb2.sh?ref=main"
@@ -215,6 +215,9 @@ pkg_install() {
     [[ $PM ]] || err "未找到可用的包管理器"
     case $PM in
     apt-get)
+        if DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null 2>&1; then
+            return 0
+        fi
         apt-get update -qq >/dev/null 2>&1
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null 2>&1
         ;;
@@ -225,6 +228,7 @@ pkg_install() {
         zypper --non-interactive install -y "$@" >/dev/null 2>&1
         ;;
     apk)
+        apk add "$@" >/dev/null 2>&1 && return 0
         apk update >/dev/null 2>&1
         apk add "$@" >/dev/null 2>&1
         ;;
@@ -236,12 +240,6 @@ ensure_deps() {
     for c in curl tar; do
         command -v "$c" >/dev/null 2>&1 || need+=("$c")
     done
-    if ! command -v xz >/dev/null 2>&1; then
-        case $PM in
-        apt-get) need+=(xz-utils) ;;
-        *) need+=(xz) ;;
-        esac
-    fi
     if ! command -v ss >/dev/null 2>&1 && ! command -v netstat >/dev/null 2>&1; then
         case $PM in
         apt-get | zypper | apk) need+=(iproute2) ;;
@@ -256,7 +254,6 @@ ensure_deps() {
     fi
     command -v curl >/dev/null 2>&1 || err "缺少 curl"
     command -v tar >/dev/null 2>&1 || err "缺少 tar"
-    command -v xz >/dev/null 2>&1 || err "缺少 xz"
 }
 
 detect_arch() {
@@ -299,17 +296,9 @@ fetch_script() {
     curl -fsSL --retry 3 --connect-timeout 15 -o "$out" "${SB_RAW}?v=$(date +%s)"
 }
 
-latest_core_ver() {
-    local v
-    v=$(http_get "https://api.github.com/repos/SagerNet/sing-box/releases/latest" 2>/dev/null |
-        sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
-    [[ $v ]] || v=$SB_CORE_FALLBACK
-    printf '%s\n' "$v"
-}
-
 install_core() {
     local ver tmp url libc=""
-    ver=$(latest_core_ver)
+    ver=$SB_CORE_FALLBACK
     tmp=$(mktemp -d) || err "mktemp 失败"
     [[ $PM == apk ]] && libc="-musl"
     url="https://github.com/SagerNet/sing-box/releases/download/${ver}/sing-box-${ver#v}-linux-${ARCH}${libc}.tar.gz"
@@ -404,89 +393,46 @@ valid_ipv6() {
     return 0
 }
 
-fetch_ip() {
-    local v=$1 ip u
-    local -a urls
-    if [[ $v == 4 ]]; then
-        urls=(https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.me/ip)
-    else
-        urls=(https://ipv6.icanhazip.com https://ifconfig.co/ip)
-    fi
-    for u in "${urls[@]}"; do
-        ip=$(curl -"$v" -fsS --max-time 8 "$u" 2>/dev/null | tr -d '[:space:]')
+fetch_geo() {
+    local v=$1 ip cc out u
+    for u in https://www.cloudflare.com/cdn-cgi/trace https://one.one.one.one/cdn-cgi/trace; do
+        out=$(curl -"$v" -fsS --max-time 5 "$u" 2>/dev/null) || continue
+        ip=$(sed -n 's/^ip=//p' <<<"$out" | tr -d '[:space:]')
+        cc=$(sed -n 's/^loc=//p' <<<"$out" | head -n1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
         if [[ $v == 4 ]] && valid_ipv4 "$ip"; then
-            printf '%s\n' "$ip"
+            [[ $cc =~ ^[a-z]{2}$ ]] || cc=""
+            printf '%s %s' "$ip" "$cc"
             return 0
         fi
         if [[ $v == 6 ]] && valid_ipv6 "$ip"; then
-            printf '%s\n' "${ip%%\%*}"
+            [[ $cc =~ ^[a-z]{2}$ ]] || cc=""
+            printf '%s %s' "${ip%%\%*}" "$cc"
             return 0
         fi
     done
-    ip=$(curl -"$v" -fsS --max-time 8 https://one.one.one.one/cdn-cgi/trace 2>/dev/null |
-        sed -n 's/^ip=//p' | tr -d '[:space:]')
-    if [[ $v == 4 ]] && valid_ipv4 "$ip"; then
-        printf '%s\n' "$ip"
-        return 0
-    fi
-    if [[ $v == 6 ]] && valid_ipv6 "$ip"; then
-        printf '%s\n' "${ip%%\%*}"
-        return 0
-    fi
-    return 1
-}
-
-fetch_country() {
-    local v=$1 cc url
-    for url in "https://www.cloudflare.com/cdn-cgi/trace" "https://one.one.one.one/cdn-cgi/trace"; do
-        cc=$(curl -"$v" -fsS --max-time 6 "$url" 2>/dev/null |
-            sed -n 's/^loc=//p' | head -n1 | tr -d '\r' | tr '[:upper:]' '[:lower:]')
-        if [[ $cc =~ ^[a-z]{2}$ && $cc != xx ]]; then
-            printf '%s' "$cc"
-            return 0
-        fi
-    done
-    for url in "https://ipinfo.io/country" "https://ipapi.co/country/"; do
-        cc=$(curl -"$v" -fsS --max-time 6 "$url" 2>/dev/null |
-            tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-        if [[ $cc =~ ^[a-z]{2}$ && $cc != xx ]]; then
-            printf '%s' "$cc"
-            return 0
-        fi
-    done
-    return 1
-}
-
-refresh_countries() {
-    if [[ -n $IPV4 ]]; then
-        V4_COUNTRY=$(fetch_country 4) || V4_COUNTRY=""
+    if [[ $v == 4 ]]; then
+        ip=$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null | tr -d '[:space:]')
+        valid_ipv4 "$ip" && printf '%s xx' "$ip"
     else
-        V4_COUNTRY=""
-    fi
-    if [[ -n $IPV6 ]]; then
-        V6_COUNTRY=$(fetch_country 6) || V6_COUNTRY=""
-    else
-        V6_COUNTRY=""
+        ip=$(curl -6 -fsS --max-time 5 https://api6.ipify.org 2>/dev/null | tr -d '[:space:]')
+        valid_ipv6 "$ip" && printf '%s xx' "${ip%%\%*}"
     fi
 }
 
 refresh_ips() {
-    local v4 v6
-    v4=$(fetch_ip 4) || v4=""
-    v6=$(fetch_ip 6) || v6=""
-    [[ -n $v4 ]] && IPV4=$v4
-    [[ -n $v6 ]] && IPV6=$v6
-    [[ -z $IPV4 && -z $IPV6 ]] && return 1
-    refresh_countries
+    local geo
+    if geo=$(fetch_geo 4); then
+        read -r IPV4 V4_COUNTRY <<<"$geo"
+    fi
+    if geo=$(fetch_geo 6); then
+        read -r IPV6 V6_COUNTRY <<<"$geo"
+    fi
+    [[ -z ${IPV4:-} && -z ${IPV6:-} ]] && return 1
     return 0
 }
 
 check_naive_ipv6() {
-    local v6
-    v6=$(fetch_ip 6) || v6=""
-    if [[ -n $v6 ]]; then
-        IPV6=$v6
-        [[ -n $V6_COUNTRY ]] || V6_COUNTRY=$(fetch_country 6) || V6_COUNTRY=""
+    if [[ -n ${IPV6:-} ]]; then
         return 0
     fi
     IPV6=""
@@ -783,11 +729,11 @@ ensure_naive_binary() {
 naive_selftest() {
     [[ -n $NAIVE_DOMAIN ]] || return 0
     local i
-    for i in 1 2 3 4; do
-        curl -sS -o /dev/null --connect-timeout 3 --max-time 5 \
+    for i in 1 2; do
+        curl -sS -o /dev/null --connect-timeout 2 --max-time 3 \
             --resolve "${NAIVE_DOMAIN}:${NAIVE_PORT}:127.0.0.1" \
             "https://${NAIVE_DOMAIN}:${NAIVE_PORT}/" >/dev/null 2>&1 && return 0
-        sleep 2
+        sleep 1
     done
     return 1
 }
@@ -1531,9 +1477,9 @@ do_install() {
             prompt_naive_params
         fi
     else
+        prompt_install_params
         IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
         refresh_ips || err "无法获取公网 IP，请检查网络"
-        prompt_install_params
         NAIVE_INSTALLED=0
     fi
 
@@ -2323,7 +2269,7 @@ choose_argo_ipver() {
 }
 
 setup_argo_node() {
-    local ipver=$1
+    local ipver=$1 geo
     [[ -x $SB_CORE ]] || {
         warn "sing-box 未安装"
         return 1
@@ -2337,9 +2283,15 @@ setup_argo_node() {
     }
     ARGO_NODE_PATH="/${ARGO_NODE_UUID%%-*}"
     if [[ $ipver == 6 ]]; then
-        [[ -n $V6_COUNTRY ]] || V6_COUNTRY=$(fetch_country 6) || V6_COUNTRY=""
+        if [[ -z $V6_COUNTRY ]]; then
+            geo=$(fetch_geo 6) || geo=""
+            [[ -n $geo ]] && read -r _ V6_COUNTRY <<<"$geo"
+        fi
     else
-        [[ -n $V4_COUNTRY ]] || V4_COUNTRY=$(fetch_country 4) || V4_COUNTRY=""
+        if [[ -z $V4_COUNTRY ]]; then
+            geo=$(fetch_geo 4) || geo=""
+            [[ -n $geo ]] && read -r _ V4_COUNTRY <<<"$geo"
+        fi
     fi
     write_argo_node_config || return 1
     install_argo_node_service
@@ -2822,7 +2774,7 @@ main() {
     detect_init
     load_meta
     if [[ -n $IPV4 && -z $V4_COUNTRY ]] || [[ -n $IPV6 && -z $V6_COUNTRY ]]; then
-        refresh_countries
+        refresh_ips
         save_meta
         write_outputs >/dev/null 2>&1 || true
     fi
